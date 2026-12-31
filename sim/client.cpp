@@ -7,8 +7,20 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <cstring>
+#include <chrono>
+#include <vector>
+#include <algorithm>
+#include <thread>
 
-const int BUFFER_SIZE = 1024;
+struct debris_coord {
+    float x;
+    float y;
+    float z;
+};
+
+void send_coord(int sock, const struct sockaddr_in& peer_addr, const debris_coord& pkt) {
+    sendto(sock, &pkt, sizeof(pkt), 0, (struct sockaddr*)&peer_addr, sizeof(peer_addr));
+}
 
 int main(int argc, char *argv[]) {
     if (argc != 3) {
@@ -34,30 +46,46 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    std::string message;
-    char buffer[BUFFER_SIZE];
+    const int TOTAL_PACKETS = 1000;
+    std::vector<double> rtt_samples;
+    rtt_samples.reserve(TOTAL_PACKETS);
 
-    std::printf("Connected to %s:%d. Type a message (or 'quit' to exit):\n", peer_ip, peer_port);
+    debris_coord pkt = {0.0f, 0.0f, 0.0f};
+    debris_coord recv_pkt = {0.0f, 0.0f, 0.0f};
+    socklen_t addr_len = sizeof(peer_addr);
 
-    while (true) {
-        std::printf("> ");
-        if (!std::getline(std::cin, message) || message == "quit") {
-            break;
-        }
+    for (int i = 0; i < TOTAL_PACKETS; ++i) {
+        pkt.x += 0.1f;
+        pkt.y += 0.05f;
+        pkt.z += 0.02f;
 
-        if (sendto(udp_client_socket, message.c_str(), message.size(), 0, (struct sockaddr*)&peer_addr, sizeof(peer_addr)) < 0) { std::perror("sendto failed");
-            continue;
-        }
+        auto t_start = std::chrono::steady_clock::now();
+        send_coord(udp_client_socket, peer_addr, pkt);
 
-        socklen_t addr_len = sizeof(peer_addr);
-        int bytes_received = recvfrom(udp_client_socket, buffer, BUFFER_SIZE - 1, 0, (struct sockaddr*)&peer_addr, &addr_len);
+        int bytes_received = recvfrom(udp_client_socket, &recv_pkt, sizeof(recv_pkt), 0, (struct sockaddr*)&peer_addr, &addr_len);
+        auto t_end = std::chrono::steady_clock::now();
+
         if (bytes_received < 0) {
             std::perror("recvfrom failed");
             continue;
         }
 
-        buffer[bytes_received] = '\0';
-        std::printf("Sent: %s to %s\n", buffer, inet_ntoa(peer_addr.sin_addr));
+        double rtt_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        rtt_samples.push_back(rtt_ms);
+
+        if (i % 100 == 0) {
+            std::printf("Sent [%d]: (%.2f, %.2f, %.2f) | RTT: %.3f ms\n", i, pkt.x, pkt.y, pkt.z, rtt_ms);
+        }
+    }
+
+    if (!rtt_samples.empty()) {
+        std::sort(rtt_samples.begin(), rtt_samples.end());
+        size_t n = rtt_samples.size();
+        double p50 = rtt_samples[n * 50 / 100];
+        double p95 = rtt_samples[n * 95 / 100];
+        double p99 = rtt_samples[n * 99 / 100];
+        std::printf("\nBenchmark (%zu/%d received):\n", n, TOTAL_PACKETS);
+        std::printf("p50: %.3f ms | p95: %.3f ms | p99: %.3f ms\n", p50, p95, p99);
     }
 
     close(udp_client_socket);
