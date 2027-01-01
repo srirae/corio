@@ -2,4 +2,4 @@ Hardware-in-the-Loop (HIL) telemetry and control engine built in C++ for the **A
 
 **More to come**
 
-The models in the simulation are created using claude.
+The models and environment are created using Claude.
