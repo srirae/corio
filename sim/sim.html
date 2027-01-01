@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RPO Simulator</title>
+<style>
+  :root { --line:rgba(160,180,205,.22); --dim:#7d8a9c; --ok:#4fd18b; --bad:#ff5a5f; --amb:#f0b44c; }
+  html, body { margin:0; height:100%; overflow:hidden; background:#000; }
+  body { font:12px/1.35 ui-monospace,"SF Mono",Menlo,Consolas,monospace; color:#d5dde8; }
+  canvas { display:block; touch-action:none; }
+  .panel { position:fixed; background:rgba(6,9,14,.48); border:1px solid var(--line); border-radius:2px;
+    -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px); }
+  #hud { top:14px; left:14px; width:248px; padding:8px; z-index:2; }
+  #badge { padding:4px 8px; border:1px solid var(--bad); color:var(--bad); font-weight:700; font-size:11px; letter-spacing:.02em; white-space:nowrap; }
+  #badge[data-s="trk"] { border-color:var(--ok); color:var(--ok); }
+  #badge[data-s="cap"] { border-color:var(--amb); color:var(--amb); }
+  #targets { display:grid; grid-template-columns:repeat(4,1fr); gap:4px; margin:6px 0; }
+  #targets button { padding:3px 0; font-size:11px; }
+  .row { display:flex; justify-content:space-between; gap:8px; padding:2px 1px; border-top:1px solid var(--line); }
+  .row span { color:var(--dim); }
+  .row b { font-weight:500; font-variant-numeric:tabular-nums; white-space:pre; text-align:right; }
+  button { font:inherit; color:#d5dde8; background:rgba(13,19,29,.45); border:1px solid var(--line); border-radius:2px; padding:6px 8px; cursor:pointer; }
+  button:hover { border-color:#8fa2bd; }
+  button[aria-pressed="true"] { background:#d5dde8; color:#05080d; }
+  #cut { width:100%; margin-top:6px; padding:6px; font-weight:700; letter-spacing:.12em; color:var(--bad); border-color:var(--bad); }
+  #cut.severed { background:var(--bad); color:#14060a; }
+  #view { right:14px; bottom:14px; display:flex; gap:6px; padding:6px; z-index:2; }
+  .tag { position:fixed; transform:translate(-50%,-50%); font-size:10px; letter-spacing:.08em; white-space:nowrap; pointer-events:none; color:var(--dim); }
+  button.tag { pointer-events:auto; padding:1px 5px; background:rgba(6,9,14,.7); }
+  button.tag.active { color:#fff; border-color:#fff; }
+  @media (max-width:640px) {
+    #hud { top:8px; left:8px; }
+    #view { right:8px; bottom:8px; }
+  }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud" class="panel">
+  <div id="badge" role="status" data-s="hold">HOLD — WAITING FOR CONNECTION</div>
+  <div id="targets" role="group" aria-label="Active target"></div>
+  <div class="row"><span>RANGE</span><b id="range"></b></div>
+  <div class="row"><span>VEL</span><b id="vel"></b></div>
+  <div class="row"><span>TUG</span><b id="tugPos"></b></div>
+  <div class="row"><span>PACKET AGE</span><b id="age"></b></div>
+  <button id="cut">CUT CONNECTION</button>
+</div>
+<div id="view" class="panel">
+  <button id="gridBtn" aria-pressed="true">LVLH Grid</button>
+  <button id="demoBtn" aria-pressed="false">Demo Mode: OFF</button>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const $ = (id) => document.getElementById(id);
+const clamp = THREE.MathUtils.clamp;
+
+const CONFIG = {
+  wsUrl: 'ws://localhost:8765', watchdogMs: 500, reconnectMs: 2000,
+  slewRate: 0.6                              // max attitude rate (rad/s)
+};
+const COLORS = { trk: new THREE.Color(0x4fd18b), hold: new THREE.Color(0xff4046), cap: new THREE.Color(0xf0a832) };
+const small = Math.min(innerWidth, innerHeight) < 640;
+
+// ================= Renderer, camera =================
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 5000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.enablePan = false;
+controls.minDistance = 5;
+controls.maxDistance = 75;
+controls.maxPolarAngle = Math.PI * 0.64;          // stay above the atmosphere
+let autoZoom = true, selectedAt = -Infinity;
+renderer.domElement.addEventListener('wheel', () => { autoZoom = false; }, { passive: true });
+renderer.domElement.addEventListener('touchstart', (e) => { if (e.touches.length > 1) autoZoom = false; }, { passive: true });
+
+// ================= Lighting: one sun + Earthshine =================
+const SUN_DIR = V(-0.84, 0.11, 0.52).normalize();
+const sun = new THREE.DirectionalLight(0xfff6ea, 5.0);
+sun.position.copy(SUN_DIR).multiplyScalar(80);
+sun.castShadow = true;
+sun.shadow.mapSize.setScalar(small ? 2048 : 4096);
+Object.assign(sun.shadow.camera, { left: -36, right: 36, top: 36, bottom: -36, near: 20, far: 150 });
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.04;
+sun.shadow.radius = 2;
+scene.add(sun);
+const earthshine = new THREE.DirectionalLight(0x4d7fd6, 0.22);
+earthshine.position.set(0.1, -1, 0.15);
+scene.add(earthshine);
+
+// Reflection map for metals: black sky, dim blue Earth below. No ambient light is used.
+{
+  const env = new THREE.Scene();
+  env.add(new THREE.Mesh(new THREE.SphereGeometry(10, 48, 24), new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    vertexShader: 'varying vec3 d; void main(){ d = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+    fragmentShader: `varying vec3 d; void main(){
+      float below = smoothstep(0.05, -0.35, d.y);
+      float limb = exp(-pow((d.y + 0.05) * 14.0, 2.0));
+      gl_FragColor = vec4(vec3(0.002) + vec3(0.06,0.13,0.27)*below + vec3(0.12,0.3,0.65)*limb, 1.0); }`
+  })));
+  const disc = new THREE.Mesh(new THREE.SphereGeometry(0.5, 16, 8), new THREE.MeshBasicMaterial({ color: new THREE.Color(14, 13, 12) }));
+  disc.position.copy(SUN_DIR).multiplyScalar(8);
+  env.add(disc);
+  scene.environment = new THREE.PMREMGenerator(renderer).fromScene(env, 0.02).texture;
+  scene.environmentIntensity = 0.75;
+}
+
+// ================= Stars =================
+for (const [count, size, bright] of [[3500, 1.0, 0.42], [350, 1.5, 0.8]]) {
+  const pos = new Float32Array(count * 3), col = new Float32Array(count * 3);
+  const v = V(), c = new THREE.Color();
+  for (let i = 0; i < count; i++) {
+    v.randomDirection().multiplyScalar(2500).toArray(pos, i * 3);
+    c.setHSL(Math.random() < 0.7 ? 0.6 : 0.09, 0.3, bright * (0.35 + 0.65 * Math.random())).toArray(col, i * 3);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({
+    size: size * renderer.getPixelRatio(), sizeAttenuation: false, vertexColors: true, depthWrite: false })));
+}
+
+// ================= Earth: terminator + Rayleigh rim =================
+const EARTH_R = 600, earthCenter = V(0, -EARTH_R - 58, 0);
+const planetUniforms = { sunDir: { value: SUN_DIR }, center: { value: earthCenter }, radius: { value: EARTH_R } };
+const planetVS = `varying vec3 vW; varying vec3 vL;
+  void main(){ vL = normalize(position); vec4 w = modelMatrix*vec4(position,1.); vW = w.xyz; gl_Position = projectionMatrix*viewMatrix*w; }`;
+const earth = new THREE.Mesh(new THREE.SphereGeometry(EARTH_R, 192, 128), new THREE.ShaderMaterial({
+  uniforms: planetUniforms, vertexShader: planetVS,
+  fragmentShader: `uniform vec3 sunDir; uniform vec3 center; varying vec3 vW; varying vec3 vL;
+    float h(vec3 p){ return fract(sin(dot(p, vec3(127.1,311.7,74.7)))*43758.5453); }
+    float n3(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+      return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x), mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
+                 mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x), mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y), f.z); }
+    float fbm(vec3 p){ float v=0., a=.5; for(int i=0;i<5;i++){ v+=a*n3(p); p*=2.1; a*=.5; } return v; }
+    void main(){
+      vec3 n = normalize(vW-center);
+      float mu = dot(n, sunDir);
+      float day = smoothstep(-0.08, 0.30, mu);
+      float land = smoothstep(.50,.57, fbm(vL*10.));
+      float cloud = smoothstep(.47,.76, fbm(vL*24. + fbm(vL*12.)*2.));
+      vec3 surf = mix(vec3(.006,.028,.085), vec3(.045,.060,.038), land);
+      surf = mix(surf, vec3(.32,.35,.40), cloud);
+      vec3 col = surf * (0.05 + 1.5*max(mu,0.)) * day;
+      col += vec3(.055,.022,.012) * exp(-pow((mu-.03)/.06, 2.)) * (.3+cloud);     // twilight band
+      float city = step(.93, n3(vL*420.)) * smoothstep(.52,.68, fbm(vL*38.)) * land;
+      col += vec3(.9,.55,.2) * city * (1.-day) * (1.-cloud);
+      float fres = pow(1. - max(dot(n, normalize(cameraPosition-vW)),0.), 4.);
+      col += vec3(.05,.20,.60) * fres * smoothstep(-.15,.35,mu);
+      gl_FragColor = vec4(col,1.);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+}));
+earth.position.copy(earthCenter);
+earth.rotation.z = 0.4;
+scene.add(earth);
+const atmosphere = new THREE.Mesh(new THREE.SphereGeometry(EARTH_R * 1.04, 192, 128), new THREE.ShaderMaterial({
+  uniforms: planetUniforms, vertexShader: planetVS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  fragmentShader: `uniform vec3 sunDir; uniform vec3 center; uniform float radius; varying vec3 vW;
+    void main(){
+      vec3 ray = normalize(vW-cameraPosition);
+      vec3 tp = cameraPosition + ray*dot(center-cameraPosition, ray);    // closest point of view ray
+      float alt = length(tp-center) - radius;
+      float glow = alt > 0. ? exp(-alt/3.2) : exp(alt/1.6);
+      float mu = dot(normalize(tp-center), sunDir);
+      float lit = smoothstep(-.18,.35,mu);
+      vec3 col = mix(vec3(.02,.12,.55), vec3(.25,.58,1.), exp(-abs(alt)/1.8));
+      col = mix(col, vec3(.9,.35,.12), exp(-pow((mu-.02)/.09,2.))*exp(-abs(alt)/1.5)*.6);
+      gl_FragColor = vec4(col, glow*(.06 + .94*lit));
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`
+}));
+atmosphere.position.copy(earthCenter);
+scene.add(atmosphere);
+
+// ================= Procedural PBR materials =================
+function canvasTex(w, h, draw, srgb = true) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 8;
+  return t;
+}
+// Crinkled foil: tiled Voronoi facets, each with its own surface tilt.
+const crinkle = canvasTex(256, 256, (g, w, h) => {
+  const seeds = Array.from({ length: 110 }, () => [Math.random() * w, Math.random() * h,
+    (Math.random() - 0.5) * 0.85, (Math.random() - 0.5) * 0.85]);
+  const img = g.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let best = 1e9, s;
+    for (const p of seeds) {
+      let dx = Math.abs(x - p[0]), dy = Math.abs(y - p[1]);
+      dx = Math.min(dx, w - dx); dy = Math.min(dy, h - dy);
+      const d = dx * dx + dy * dy;
+      if (d < best) { best = d; s = p; }
+    }
+    const nx = s[2] + (Math.random() - 0.5) * 0.05, ny = s[3], nz = Math.sqrt(1 - nx * nx - ny * ny);
+    img.data.set([(nx + 1) * 127.5, (ny + 1) * 127.5, (nz + 1) * 127.5, 255], (y * w + x) * 4);
+  }
+  g.putImageData(img, 0, 0);
+}, false);
+const cells = canvasTex(256, 128, (g, w, h) => {
+  g.fillStyle = '#59616c'; g.fillRect(0, 0, w, h);
+  for (let x = 0; x < 8; x++) for (let y = 0; y < 4; y++) {
+    g.fillStyle = (x + y) % 2 ? '#0a1330' : '#0d193c';
+    g.fillRect(x * 32 + 1, y * 32 + 1, 30, 30);
+    g.fillStyle = '#39466a'; g.fillRect(x * 32 + 10, y * 32 + 1, 1, 30); g.fillRect(x * 32 + 21, y * 32 + 1, 1, 30);
+  }
+});
+const wornPaint = canvasTex(512, 512, (g, w, h) => {
+  g.fillStyle = '#c9c6bd'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#3b3a38'; g.fillRect(0, 60, w, 26); g.fillRect(0, 400, w, 12);
+  g.fillStyle = '#9b4a2a'; g.fillRect(0, 96, w, 14);
+  for (let i = 0; i < 500; i++) {                 // streaks
+    g.fillStyle = `rgba(70,55,40,${Math.random() * 0.12})`;
+    g.fillRect(Math.random() * w, Math.random() * h, 1 + Math.random() * 4, 10 + Math.random() * 90);
+  }
+  for (let i = 0; i < 900; i++) {                 // chips and pitting
+    g.fillStyle = Math.random() < 0.5 ? 'rgba(40,38,36,.55)' : 'rgba(150,150,155,.6)';
+    g.beginPath(); g.arc(Math.random() * w, Math.random() * h, Math.random() * 2.4, 0, 7); g.fill();
+  }
+});
+
+const std = (o) => new THREE.MeshStandardMaterial(o);
+const mat = {
+  foil:   std({ color: 0xd9a441, metalness: 1.0, roughness: 0.26, normalMap: crinkle, normalScale: new THREE.Vector2(0.9, 0.9) }),
+  silver: std({ color: 0xbfc3c8, metalness: 1.0, roughness: 0.34, normalMap: crinkle, normalScale: new THREE.Vector2(0.5, 0.5) }),
+  alu:    std({ color: 0x9aa3ad, metalness: 0.85, roughness: 0.46 }),
+  anod:   std({ color: 0x252a31, metalness: 0.8, roughness: 0.55 }),
+  cell:   std({ map: cells, metalness: 0.35, roughness: 0.2 }),
+  paint:  std({ map: wornPaint, metalness: 0.15, roughness: 0.68 }),
+  nozzle: std({ color: 0x5a4636, metalness: 0.95, roughness: 0.4, side: THREE.DoubleSide }),
+  white:  std({ color: 0xd8d8d4, metalness: 0.05, roughness: 0.75, side: THREE.DoubleSide })
+};
+
+function mesh(geo, material, parent, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, material);
+  m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+const cyl = (a, b, h, s = 24, open = false) => new THREE.CylinderGeometry(a, b, h, s, 1, open);
+// Panel in the XZ plane: substrate with cells on the +Y face.
+function panel(w, d, parent, x, y, z) {
+  const p = new THREE.Group(); p.position.set(x, y, z); parent.add(p);
+  mesh(box(w, 0.03, d), mat.alu, p);
+  mesh(new THREE.PlaneGeometry(w - 0.05, d - 0.05), mat.cell, p, 0, 0.017, 0).rotation.x = -Math.PI / 2;
+  return p;
+}
+
+// ================= Space tug (nose = +Z) =================
+const tug = new THREE.Group();
+const NOSE_Z = 1.14;
+const sensorMat = new THREE.MeshBasicMaterial({ toneMapped: false });
+const RCS_PORTS = [];                          // body-frame position and exhaust direction
+{
+  const alongZ = (g) => g.rotateX(Math.PI / 2);
+  mesh(alongZ(cyl(0.52, 0.52, 1.25, 8)), mat.foil, tug);
+  mesh(alongZ(cyl(0.535, 0.535, 0.2, 8)), mat.anod, tug, 0, 0, -0.2);
+  mesh(alongZ(cyl(0.34, 0.52, 0.28, 8)), mat.alu, tug, 0, 0, 0.765);
+  mesh(alongZ(cyl(0.52, 0.4, 0.22, 8)), mat.anod, tug, 0, 0, -0.735);
+  for (const z of [0.6, -0.6]) mesh(new THREE.TorusGeometry(0.53, 0.028, 8, 8), mat.alu, tug, 0, 0, z).rotation.z = Math.PI / 8;
+  mesh(box(0.34, 0.14, 0.5), mat.white, tug, 0, 0.54, 0.12);
+  mesh(box(0.26, 0.08, 0.3), mat.silver, tug, 0, -0.53, 0.15);
+  mesh(alongZ(cyl(0.2, 0.24, 0.16)), mat.alu, tug, 0, 0, 0.98);
+  mesh(new THREE.TorusGeometry(0.16, 0.03, 10, 32), mat.anod, tug, 0, 0, 1.065);
+  mesh(new THREE.CircleGeometry(0.1, 32), sensorMat, tug, 0, 0, 1.067);
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2 + Math.PI / 2, x = Math.cos(a) * 0.3, y = Math.sin(a) * 0.3;
+    mesh(alongZ(cyl(0.022, 0.022, 0.34, 8)), mat.alu, tug, x, y, 1.02);
+    mesh(new THREE.SphereGeometry(0.045, 10, 8), mat.white, tug, x, y, 1.2);
+  }
+  for (const s of [-1, 1]) {
+    mesh(cyl(0.032, 0.032, 0.42, 8).rotateZ(Math.PI / 2), mat.alu, tug, s * 0.7, 0, -0.05);
+    for (let i = 0; i < 2; i++) panel(0.86, 0.74, tug, s * (1.35 + i * 0.9), 0, -0.05);
+  }
+  for (const [x, y] of [[-0.2, -0.2], [0.2, -0.2], [-0.2, 0.2], [0.2, 0.2]])
+    mesh(alongZ(cyl(0.07, 0.135, 0.26, 16, true)), mat.nozzle, tug, x, y, -0.96);
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const z of [0.4, -0.46]) {
+    const p = V(sx * 0.5, sy * 0.24, z);
+    mesh(box(0.11, 0.11, 0.11), mat.anod, tug, p.x, p.y, p.z);
+    for (const d of [V(sx, 0, 0), V(0, sy, 0), V(0, 0, Math.sign(z))]) {
+      const noz = mesh(cyl(0.012, 0.032, 0.06, 8, true), mat.nozzle, tug);
+      noz.position.copy(p).addScaledVector(d, 0.08);
+      noz.quaternion.setFromUnitVectors(V(0, -1, 0), d);
+      RCS_PORTS.push({ pos: p.clone().addScaledVector(d, 0.11), dir: d });
+    }
+  }
+  mesh(cyl(0.015, 0.015, 0.34, 8), mat.alu, tug, 0, 0.74, -0.25);
+  mesh(new THREE.SphereGeometry(0.22, 24, 10, 0, Math.PI * 2, 0, 0.9), mat.white, tug, 0, 1.08, -0.25).rotation.x = Math.PI - 0.35;
+}
+scene.add(tug);
+
+// ================= Debris targets (torque-free rigid bodies) =================
+function buildCubeSat(g) {
+  mesh(box(0.72, 1.2, 0.72), mat.alu, g);
+  for (const x of [-0.37, 0.37]) for (const z of [-0.37, 0.37]) mesh(box(0.07, 1.34, 0.07), mat.anod, g, x, 0, z);
+  mesh(box(0.6, 0.8, 0.03), mat.foil, g, 0, 0, 0.375);
+  mesh(box(0.03, 0.7, 0.55), mat.foil, g, -0.375, -0.1, 0);
+  mesh(cyl(0.012, 0.012, 0.8, 6), mat.alu, g, 0.2, 1.0, 0.2);
+  mesh(cyl(0.012, 0.012, 0.5, 6), mat.alu, g, -0.34, 0.8, -0.2).rotation.z = 1.0;
+  mesh(cyl(0.16, 0.28, 0.3, 16, true), mat.nozzle, g, 0, -0.74, 0);
+  panel(0.95, 0.7, g, 0.86, 0.1, 0).rotation.x = Math.PI / 2;
+  panel(0.5, 0.65, g, -0.66, -0.15, 0).rotation.set(1.3, 0.2, 0.55);
+}
+function buildUpperStage(g) {
+  mesh(cyl(0.68, 0.68, 2.2, 40, true), mat.paint, g);
+  mesh(new THREE.SphereGeometry(0.68, 40, 12, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, 0.4, 1), mat.foil, g, 0, 1.1, 0);
+  mesh(new THREE.CircleGeometry(0.68, 40).rotateX(Math.PI / 2), mat.anod, g, 0, -1.1, 0);
+  for (const y of [1.1, 0.35, -0.5, -1.1]) mesh(new THREE.TorusGeometry(0.685, 0.022, 8, 48).rotateX(Math.PI / 2), mat.alu, g, 0, y, 0);
+  mesh(cyl(0.16, 0.16, 0.25), mat.alu, g, 0, -1.22, 0);
+  mesh(cyl(0.16, 0.46, 0.65, 32, true), mat.nozzle, g, 0, -1.62, 0);
+  for (const a of [0.4, 2.5, 4.6]) mesh(new THREE.SphereGeometry(0.17, 20, 12), mat.silver, g, Math.cos(a) * 0.42, -1.18, Math.sin(a) * 0.42);
+  mesh(box(0.1, 1.9, 0.07), mat.anod, g, 0, 0, 0.72);
+}
+function buildArray(g) {
+  mesh(box(0.1, 0.1, 2.0), mat.anod, g);
+  mesh(cyl(0.05, 0.05, 3.1, 8).rotateZ(Math.PI / 2), mat.alu, g, -0.15, 0, -0.15);
+  for (const [x, z] of [[-1.15, -0.5], [-1.15, 0.5], [-0.42, -0.5], [-0.42, 0.5], [0.42, -0.5]]) panel(0.68, 0.94, g, x, 0, z);
+  panel(0.68, 0.6, g, 0.55, -0.22, 0.55).rotation.set(0.35, 0.2, -0.6);    // torn cell string
+  panel(0.4, 0.5, g, 1.3, 0.1, -0.55).rotation.set(-0.2, 0.5, 0.25);
+  mesh(box(0.35, 0.22, 0.3), mat.foil, g, 0, 0, 1.08);
+}
+function buildFragments(g) {
+  const kinds = [mat.foil, mat.alu, mat.anod, mat.silver, mat.paint];
+  for (let i = 0; i < 26; i++) {
+    const r = 0.06 + Math.random() * Math.random() * 0.3;
+    const geo = i % 3 === 0 ? box(r * 2.4, 0.025, r * 1.6) : new THREE.TetrahedronGeometry(r);
+    const m = mesh(geo, i < 2 ? mat.foil : kinds[i % kinds.length], g);
+    if (i < 2) m.scale.setScalar(1.8);
+    m.position.randomDirection().multiplyScalar(i < 2 ? 0.25 : 0.3 + Math.random() * 0.9);
+    m.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+    m.userData.spin = V().randomDirection().multiplyScalar(0.1 + Math.random() * 0.35);
+  }
+}
+
+// axis = side of the target the tug arrives from. LVLH: +X = V-bar, -Y = R-bar (nadir).
+const TARGETS = [
+  { name: 'CubeSat',             pos: V(20, 3, 4),     build: buildCubeSat,    standoff: 2.5, axis: V(-1, 0, 0), bar: 'V-bar', I: [1.6, 0.7, 2.3], w: [0.05, 0.28, 0.17] },
+  { name: 'Spent upper stage',   pos: V(7, 8, -26),  build: buildUpperStage, standoff: 3.2, axis: V(0, -1, 0), bar: 'R-bar', I: [3.0, 1.0, 3.1], w: [0.11, 0.09, 0.06] },
+  { name: 'Damaged solar array', pos: V(-23, 4, -10), build: buildArray,      standoff: 3.2, axis: V(1, 0, 0),  bar: 'V-bar', I: [1.1, 3.2, 2.2], w: [0.07, 0.04, 0.13] },
+  { name: 'Fragment cluster',    pos: V(-11, -3, 17), build: buildFragments,  standoff: 2.8, axis: V(0, -1, 0), bar: 'R-bar', I: [1.4, 1.9, 2.5], w: [0.04, 0.10, 0.05] }
+];
+const hitSpheres = [];
+TARGETS.forEach((t, i) => {
+  t.id = `OBJ-0${i + 1}`;
+  t.group = new THREE.Group();
+  t.build(t.group);
+  t.group.position.copy(t.pos);
+  t.group.rotation.set(0.5 + i, i * 1.3, 0.35);
+  scene.add(t.group);
+  t.omega = V(...t.w);
+  t.capture = t.pos.clone().addScaledVector(t.axis, t.standoff);
+  const hit = new THREE.Mesh(new THREE.SphereGeometry(2.2, 8, 6), new THREE.MeshBasicMaterial());
+  hit.visible = false; hit.position.copy(t.pos); hit.userData.index = i;
+  scene.add(hit); hitSpheres.push(hit);
+});
+
+const dq = new THREE.Quaternion(), tmp = V();
+function rotateBody(obj, omega, dt) {
+  const rate = omega.length();
+  if (rate > 1e-6) obj.quaternion.multiply(dq.setFromAxisAngle(tmp.copy(omega).divideScalar(rate), rate * dt)).normalize();
+}
+function tumble(t, dt) {                        // Euler's equations, no external torque
+  const [a, b, c] = t.I, w = t.omega;
+  const dx = (b - c) / a * w.y * w.z, dy = (c - a) / b * w.z * w.x, dz = (a - b) / c * w.x * w.y;
+  w.x += dx * dt; w.y += dy * dt; w.z += dz * dt;
+  rotateBody(t.group, w, dt);
+  for (const child of t.group.children) if (child.userData.spin) rotateBody(child, child.userData.spin, dt);
+}
+
+// ================= LVLH grid =================
+const lvlh = new THREE.Group();
+const labels = [];                              // { el, pos, visible() }
+function tag(text, pos, visible = () => true, el = document.createElement('div')) {
+  el.className = 'tag'; el.textContent = text; document.body.appendChild(el);
+  labels.push({ el, pos, visible });
+  return el;
+}
+{
+  const grid = new THREE.GridHelper(72, 36, 0x6f86a6, 0x4a5a72);
+  grid.position.y = -9;
+  Object.assign(grid.material, { transparent: true, opacity: 0.17, depthWrite: false });
+  lvlh.add(grid);
+  const origin = V(0, -9, 0);
+  for (const [name, dir, len, color] of [['+V-BAR', V(1, 0, 0), 28, 0xc96a6a], ['+R-BAR (NADIR)', V(0, -1, 0), 6, 0x6a93c9], ['+H-BAR', V(0, 0, -1), 28, 0x74b08a]]) {
+    const end = origin.clone().addScaledVector(dir, len);
+    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([origin, end]),
+      new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.55 }));
+    lvlh.add(line);
+    tag(name, end, () => lvlh.visible);
+  }
+}
+scene.add(lvlh);
+
+// ================= Approach trajectory =================
+const N = 240;
+const path = { pts: [], dist: [], length: 0, s: 0, v: 0 };
+
+function planPath(from, ti) {
+  const t = TARGETS[ti], p3 = t.capture;
+  const d = from.distanceTo(p3);
+  const p2 = p3.clone().addScaledVector(t.axis, Math.min(4.5, d * 0.45));
+  const near = TARGETS.find((o) => from.distanceTo(o.pos) < o.standoff + 0.6);
+  let best, bestPenalty = Infinity;
+  const bows = [[0, -1.5, 0], [0, 2.5, 0], [0, -3, 0], [3, 1, 0], [-3, 1, 0], [0, 1, 3], [0, 1, -3], [0, 6, 0], [6, 3, 0], [-6, 3, 0], [0, 3, 6], [0, 3, -6]];
+  for (const b of bows) {
+    const bow = V(...b);
+    const p1 = from.clone().lerp(p3, 0.3).add(bow);
+    if (near) p1.copy(from).addScaledVector(from.clone().sub(near.pos).normalize(), 3).addScaledVector(bow, 0.7);   // back out first
+    const curve = new THREE.CubicBezierCurve3(from.clone(), p1, p2.clone().addScaledVector(bow, 0.25), p3.clone());
+    const pts = curve.getSpacedPoints(N);
+    let penalty = 0;
+    for (const o of TARGETS) {                   // keep-out check against every object
+      const keep = Math.min(o.standoff - 0.3, from.distanceTo(o.pos) - 0.15);
+      for (const p of pts) penalty += Math.max(0, keep - p.distanceTo(o.pos));
+    }
+    if (penalty < bestPenalty) { best = pts; bestPenalty = penalty; }
+    if (penalty === 0) break;
+  }
+  path.pts = best;
+  path.dist = [0];
+  for (let i = 1; i <= N; i++) path.dist[i] = path.dist[i - 1] + best[i].distanceTo(best[i - 1]);
+  path.length = path.dist[N];
+  path.s = path.v = 0;                          // progress and speed along this path
+  rebuildPathVisuals();
+}
+function pointAt(s) {
+  let i = 1;
+  while (i < N && path.dist[i] < s) i++;
+  const span = path.dist[i] - path.dist[i - 1];
+  return path.pts[i - 1].clone().lerp(path.pts[i], span > 1e-6 ? clamp((s - path.dist[i - 1]) / span, 0, 1) : 1);
+}
+
+const pathUniforms = { color: { value: COLORS.hold.clone() }, progress: { value: 0 } };
+const pathLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.ShaderMaterial({
+  uniforms: pathUniforms, transparent: true, depthWrite: false,
+  vertexShader: 'attribute float dist; varying float vD; void main(){ vD = dist; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+  fragmentShader: `uniform vec3 color; uniform float progress; varying float vD;
+    void main(){
+      if (fract(vD*2.6) > 0.58) discard;
+      float behind = progress - vD;
+      float a = behind > 0. ? 0.35*(1. - behind/1.5) : 0.9;
+      if (a <= 0.) discard;
+      gl_FragColor = vec4(color, a);
+      #include <colorspace_fragment>
+    }`
+}));
+pathLine.frustumCulled = false;
+scene.add(pathLine);
+const ticks = new THREE.Group();
+scene.add(ticks);
+const tickMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.6, toneMapped: false });
+const tickGeo = new THREE.TorusGeometry(0.11, 0.009, 6, 24);
+const ringMat = new THREE.MeshBasicMaterial({ transparent: true, toneMapped: false, depthWrite: false });
+const ring = new THREE.Mesh(new THREE.TorusGeometry(0.85, 0.016, 8, 72), ringMat);
+const ringOuter = new THREE.Mesh(new THREE.TorusGeometry(1.0, 0.007, 6, 72), ringMat);
+ring.add(ringOuter);
+scene.add(ring);
+
+function rebuildPathVisuals() {
+  pathLine.geometry.dispose();
+  pathLine.geometry = new THREE.BufferGeometry().setFromPoints(path.pts);
+  pathLine.geometry.setAttribute('dist', new THREE.Float32BufferAttribute(path.dist, 1));
+  ticks.clear();
+  for (let s = 3; s < path.length - 1.5; s += 3) {
+    const m = new THREE.Mesh(tickGeo, tickMat);
+    m.position.copy(pointAt(s));
+    m.lookAt(pointAt(s + 0.1));
+    m.userData.s = s;
+    ticks.add(m);
+  }
+  ring.position.copy(path.pts[N]);
+  ring.lookAt(path.pts[N].clone().add(TARGETS[active].axis));
+}
+
+// ================= LiDAR cone and capture tether =================
+const beamUniforms = { color: { value: COLORS.hold.clone() }, time: { value: 0 }, len: { value: 1 } };
+const beam = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.55, 0.05, 1, 48, 1, true).rotateX(Math.PI / 2).translate(0, 0, 0.5),
+  new THREE.ShaderMaterial({
+    uniforms: beamUniforms, transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+    vertexShader: 'varying float vT; void main(){ vT = position.z; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+    fragmentShader: `uniform vec3 color; uniform float time; uniform float len; varying float vT;
+      void main(){
+        float pulse = pow(.5+.5*sin(vT*len*7. - time*7.), 10.);
+        gl_FragColor = vec4(color, mix(.11,.025,vT) + pulse*.07);
+        #include <colorspace_fragment>
+      }`
+  }));
+scene.add(beam);
+const tether = new THREE.Line(new THREE.BufferGeometry().setFromPoints([V(), V()]),
+  new THREE.LineBasicMaterial({ color: 0xf0b44c }));
+tether.frustumCulled = false;
+scene.add(tether);
+
+// ================= RCS cold-gas puffs =================
+const MAXP = 1500;
+const parts = { pos: new Float32Array(MAXP * 3), vel: new Float32Array(MAXP * 3), age: new Float32Array(MAXP).fill(9), life: new Float32Array(MAXP).fill(1), next: 0 };
+const puffGeo = new THREE.BufferGeometry();
+puffGeo.setAttribute('position', new THREE.BufferAttribute(parts.pos, 3));
+puffGeo.setAttribute('fade', new THREE.BufferAttribute(new Float32Array(MAXP), 1));
+const puffs = new THREE.Points(puffGeo, new THREE.ShaderMaterial({
+  uniforms: { scale: { value: 1 } }, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: `attribute float fade; uniform float scale; varying float vF;
+    void main(){ vF = fade; vec4 mv = modelViewMatrix*vec4(position,1.);
+      gl_PointSize = scale*(0.05 + 0.12*(1.-fade))/-mv.z; gl_Position = projectionMatrix*mv; }`,
+  fragmentShader: `varying float vF; void main(){
+      float r = length(gl_PointCoord-.5)*2.; if (r > 1. || vF <= 0.) discard;
+      gl_FragColor = vec4(mix(vec3(.45,.8,1.), vec3(1.), vF), (1.-r)*vF*.55);
+      #include <colorspace_fragment>
+    }`
+}));
+puffs.frustumCulled = false;
+scene.add(puffs);
+
+function emit(port, count) {
+  const pos = port.pos.clone().applyQuaternion(tug.quaternion).add(tug.position);
+  const dir = port.dir.clone().applyQuaternion(tug.quaternion);
+  for (let k = 0; k < count; k++) {
+    const i = parts.next; parts.next = (i + 1) % MAXP;
+    const v = dir.clone().multiplyScalar(1.1 + Math.random() * 1.2).add(tmp.randomDirection().multiplyScalar(0.28));
+    pos.toArray(parts.pos, i * 3); v.toArray(parts.vel, i * 3);
+    parts.age[i] = 0; parts.life[i] = 0.18 + Math.random() * 0.28;
+  }
+}
+// Fire the thrusters whose exhaust opposes the wanted acceleration (world frame).
+function thrust(accelDir, count = 5) {
+  const exhaust = accelDir.clone().normalize().negate().applyQuaternion(tug.quaternion.clone().invert());
+  for (const port of RCS_PORTS) if (port.dir.dot(exhaust) > 0.68) emit(port, count);
+}
+function attitudePulse() {                      // couple: two opposed thrusters
+  const i = Math.floor(Math.random() * RCS_PORTS.length);
+  emit(RCS_PORTS[i], 5);
+  emit(RCS_PORTS[(i + 12) % RCS_PORTS.length], 5);
+}
+function updatePuffs(dt) {
+  const fade = puffGeo.attributes.fade.array;
+  for (let i = 0; i < MAXP; i++) {
+    parts.age[i] += dt;
+    fade[i] = Math.max(0, 1 - parts.age[i] / parts.life[i]);
+    if (fade[i] > 0) for (let k = 0; k < 3; k++) parts.pos[i * 3 + k] += parts.vel[i * 3 + k] * dt;
+  }
+  puffGeo.attributes.position.needsUpdate = puffGeo.attributes.fade.needsUpdate = true;
+}
+
+// ================= Link state, watchdog, kill switch =================
+let active = 0;
+const velocity = V(), lastMoveDir = V(0, 0, 1);
+const link = { lastPacket: -Infinity, commanded: 'HOLD', cut: false, tracking: false, cause: 'Awaiting telemetry', ws: 'connecting' };
+let captured = false;
+
+function enterHold() {
+  const braking = velocity.lengthSq() > 1e-4 ? velocity.clone().negate() : lastMoveDir.clone().negate();
+  thrust(braking, 14);
+  velocity.set(0, 0, 0);
+  path.v = 0;                                   // path.s is kept: resume from this exact spot
+}
+function evaluate(now = performance.now()) {
+  if (demo.on && !link.cut) { link.lastPacket = now; link.commanded = 'TRK'; }   // demo = healthy link
+  const fresh = !link.cut && now - link.lastPacket <= CONFIG.watchdogMs;
+  const tracking = fresh && link.commanded === 'TRK';
+  if (link.tracking && !tracking) enterHold();
+  link.tracking = tracking;
+  if (link.cut) link.cause = 'Connection cut by operator';
+  else if (tracking) link.cause = captured ? `Soft capture of ${TARGETS[active].id}, despinning` : 'Telemetry nominal';
+  else if (fresh) link.cause = 'HOLD commanded by telemetry';
+  else if (link.lastPacket !== -Infinity) link.cause = `Watchdog: no telemetry for >${CONFIG.watchdogMs} ms`;
+}
+function handlePacket(raw) {
+  if (link.cut) return;
+  let msg;
+  try { msg = JSON.parse(raw); } catch { return; }
+  if (!msg || typeof msg.state !== 'string') return;
+  link.commanded = msg.state === 'TRK' ? 'TRK' : 'HOLD';
+  link.lastPacket = performance.now();
+  evaluate(link.lastPacket);
+}
+function resetLink(cause) {
+  link.lastPacket = -Infinity;
+  link.commanded = 'HOLD';
+  link.cause = cause;
+  evaluate();
+}
+function connect() {
+  const retry = () => setTimeout(connect, CONFIG.reconnectMs);
+  let socket;
+  link.ws = 'connecting';
+  try { socket = new WebSocket(CONFIG.wsUrl); } catch { link.ws = 'unavailable'; retry(); return; }
+  socket.onopen = () => { link.ws = 'connected'; };
+  socket.onmessage = (e) => { if (!demo.on) handlePacket(e.data); };
+  socket.onclose = () => { link.ws = 'offline'; if (!demo.on) resetLink('WebSocket disconnected'); retry(); };
+}
+
+// ================= Demo mode =================
+const demo = { on: false };
+function selectTarget(i) {
+  autoZoom = true; selectedAt = performance.now();
+  if (i === active) return;
+  active = i; captured = false;
+  planPath(tug.position.clone(), active);
+  document.querySelectorAll('#targets button').forEach((b, k) => b.setAttribute('aria-pressed', String(k === i)));
+  labels.forEach((l) => { if (l.el.dataset.i) l.el.classList.toggle('active', +l.el.dataset.i === i); });
+}
+
+// ================= UI wiring =================
+TARGETS.forEach((t, i) => {
+  const b = document.createElement('button');
+  b.textContent = t.id;
+  b.setAttribute('aria-pressed', String(i === 0));
+  b.onclick = () => selectTarget(i);
+  $('targets').appendChild(b);
+  const el = tag(t.id, t.pos.clone().add(V(0, 1.9, 0)), () => true, document.createElement('button'));
+  el.dataset.i = i; el.classList.toggle('active', i === 0);
+  el.onclick = () => selectTarget(i);
+});
+$('cut').onclick = () => {
+  link.cut = !link.cut;
+  $('cut').textContent = link.cut ? 'RESTORE CONNECTION' : 'CUT CONNECTION';
+  $('cut').classList.toggle('severed', link.cut);
+  if (link.cut) {
+    const was = link.tracking;
+    evaluate();                                 // falls into enterHold() if we were moving
+    if (!was) enterHold();
+  } else {
+    resetLink('Awaiting telemetry');            // live mode resumes on the next packet
+  }
+};
+$('demoBtn').onclick = () => {
+  demo.on = !demo.on;
+  $('demoBtn').textContent = `Demo Mode: ${demo.on ? 'ON' : 'OFF'}`;
+  $('demoBtn').setAttribute('aria-pressed', String(demo.on));
+  resetLink('Awaiting telemetry');
+};
+$('gridBtn').onclick = () => {
+  lvlh.visible = !lvlh.visible;
+  $('gridBtn').setAttribute('aria-pressed', String(lvlh.visible));
+};
+const ray = new THREE.Raycaster(), down = new THREE.Vector2();
+renderer.domElement.addEventListener('pointerdown', (e) => down.set(e.clientX, e.clientY));
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return;     // it was a camera drag
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2), camera);
+  const hit = ray.intersectObjects(hitSpheres)[0];
+  if (hit) selectTarget(hit.object.userData.index);
+});
+
+// ================= Layout =================
+function resize() {
+  camera.aspect = innerWidth / innerHeight;
+  // Shift the picture out from under the HUD.
+  if (innerWidth > 640) camera.setViewOffset(innerWidth, innerHeight, -150, 0, innerWidth, innerHeight);
+  else camera.setViewOffset(innerWidth, innerHeight, 0, -($('hud').offsetHeight / 2), innerWidth, innerHeight);
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  puffs.material.uniforms.scale.value = innerHeight * renderer.getPixelRatio() / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+}
+addEventListener('resize', resize);
+
+// ================= Motion =================
+const aim = new THREE.Object3D();
+let pulseClock = 0, slewing = false;
+function moveTug(dt) {
+  const left = path.length - path.s;
+  const want = Math.min(1.8, 0.12 + left * 0.16, Math.sqrt(2 * 0.3 * left) + 0.02);   // slows on arrival
+  path.v += clamp(want - path.v, -0.5 * dt, 0.3 * dt);
+  path.s = Math.min(path.length, path.s + path.v * dt);
+  const next = pointAt(path.s);
+  const prev = velocity.clone();
+  velocity.copy(next).sub(tug.position).divideScalar(dt);
+  tug.position.copy(next);
+  if (velocity.lengthSq() > 1e-4) lastMoveDir.copy(velocity).normalize();
+
+  aim.position.copy(tug.position);
+  aim.lookAt(TARGETS[active].pos);
+  const err = tug.quaternion.angleTo(aim.quaternion);
+  if (err > 1e-4) tug.quaternion.rotateTowards(aim.quaternion, Math.min(CONFIG.slewRate, err * 1.5) * dt);
+  slewing = err > 0.07;
+}
+
+let prevVel = V(), burnClock = 0;
+function guidancePuffs(dt) {
+  burnClock += dt; pulseClock += dt;
+  if (burnClock > 0.22) {                      // acceleration over the last pulse window
+    const dv = velocity.clone().sub(prevVel);
+    if (dv.length() / burnClock > 0.035) thrust(dv, 5);
+    prevVel.copy(velocity); burnClock = 0;
+  }
+  if (pulseClock > (slewing ? 0.35 : 2.6)) {
+    if (slewing || velocity.length() > 0.05) attitudePulse();
+    pulseClock = 0;
+  }
+}
+
+// ================= HUD =================
+const fmt = (v) => [v.x, v.y, v.z].map((n) => n.toFixed(2).padStart(6)).join(' ');
+function setText(id, s) { const el = $(id); if (el.textContent !== s) el.textContent = s; }
+function updateHud(now, state) {
+  const t = TARGETS[active];
+  const los = t.pos.clone().sub(tug.position), range = los.length();
+  const closing = velocity.dot(los.normalize());
+  $('badge').dataset.s = state;
+  setText('badge', { trk: 'TRACKING', hold: 'HOLD — WAITING FOR CONNECTION', cap: 'CAPTURED' }[state]);
+  $('badge').title = link.cause;                // reason available on hover
+  setText('range', `${range.toFixed(2)} m`);
+  setText('vel', `${(Math.abs(closing) < 0.0005 ? 0 : closing).toFixed(3)} m/s`);
+  const age = now - link.lastPacket;
+  setText('age', !Number.isFinite(age) ? '—' : age < 10000 ? `${Math.round(age)} ms` : `${Math.round(age / 1000)} s`);
+  setText('tugPos', fmt(tug.position));
+}
+const proj = V();
+function updateLabels() {
+  const hud = $('hud').getBoundingClientRect();
+  for (const l of labels) {
+    proj.copy(l.pos).project(camera);
+    const x = (proj.x + 1) / 2 * innerWidth, y = (1 - proj.y) / 2 * innerHeight;
+    const show = l.visible() && proj.z < 1 && !(x > hud.left - 30 && x < hud.right + 30 && y > hud.top && y < hud.bottom);
+    l.el.style.display = show ? '' : 'none';
+    l.el.style.left = `${x}px`; l.el.style.top = `${y}px`;
+  }
+}
+
+// ================= Init and main loop =================
+tug.position.set(0, 0, 0);
+tug.lookAt(TARGETS[0].pos);
+planPath(tug.position.clone(), 0);
+
+const focus = () => tug.position.clone().add(TARGETS[active].pos).multiplyScalar(0.5);
+controls.target.set(-1, 0, -4);
+const aspectFit = Math.max(1, 1.15 / (innerWidth / innerHeight));
+camera.position.copy(controls.target).addScaledVector(V(0.08, 0.36, 1).normalize(), Math.min(54 * aspectFit, 75));
+resize();
+
+const clock = new THREE.Clock();
+let time = 0;
+renderer.setAnimationLoop(() => {
+  const frame = Math.min(clock.getDelta(), 0.25);
+  const now = performance.now();
+  time += frame;
+  evaluate(now);                               // watchdog runs before any motion
+
+  const t = TARGETS[active];
+  const steps = Math.ceil(frame / (1 / 60)) || 1, dt = frame / steps;
+  for (let i = 0; i < steps; i++) {
+    for (const body of TARGETS) tumble(body, dt);
+    if (link.tracking && dt > 0) { moveTug(dt); guidancePuffs(dt); }
+    updatePuffs(dt);
+  }
+
+  if (link.tracking) {
+    captured = path.length - path.s < 0.01;
+    if (captured) t.omega.multiplyScalar(Math.exp(-0.15 * frame));
+    beamUniforms.time.value += frame;
+    evaluate(now);
+  }
+
+  const state = !link.tracking ? 'hold' : captured ? 'cap' : 'trk';
+  const color = COLORS[state];
+  pathUniforms.color.value.copy(color);
+  pathUniforms.progress.value = path.s;
+  beamUniforms.color.value.copy(color);
+  sensorMat.color.copy(color);
+  tickMat.color.copy(color);
+  ringMat.color.copy(color);
+  for (const m of ticks.children) m.visible = m.userData.s > path.s + 0.2;
+  const pulse = 0.5 + 0.5 * Math.sin(time * 3.2);
+  ring.scale.setScalar(0.94 + pulse * 0.1);
+  ringMat.opacity = 0.3 + pulse * 0.4;
+
+  tug.updateMatrixWorld();
+  const nose = tug.localToWorld(V(0, 0, NOSE_Z));
+  const length = Math.max(nose.distanceTo(t.pos) - 0.35, 0.01);
+  beam.position.copy(nose);
+  beam.lookAt(t.pos);
+  beam.scale.set(1, 1, length);
+  beamUniforms.len.value = length;
+  tether.visible = captured;
+  tether.geometry.setFromPoints([nose, t.pos]);
+
+  if (link.tracking || now - selectedAt < 3000) {
+    const ease = 1 - Math.exp(-0.8 * frame);
+    controls.target.lerp(focus(), ease);
+    if (autoZoom) {                            // close in as the range closes
+      const offset = camera.position.clone().sub(controls.target);
+      const want = Math.min(75, clamp(tug.position.distanceTo(t.pos) * 1.4 + 12, 17, 55) * Math.max(1, 1.15 / camera.aspect));
+      camera.position.copy(controls.target).add(offset.setLength(THREE.MathUtils.lerp(offset.length(), want, ease)));
+    }
+  }
+  controls.update();
+  updateHud(now, state);
+  updateLabels();
+  renderer.render(scene, camera);
+});
+
+connect();
+</script>
+</body>
+</html>
